@@ -30,44 +30,83 @@ pub(crate) const CLIENT_TIMEOUT: u64 = 120;
 #[cfg(unix)]
 const DEFAULT_DOCKER_SOCKET: &str = "/var/run/docker.sock";
 
+fn default_docker_socket() -> &'static str {
+    #[cfg(unix)]
+    {
+        DEFAULT_DOCKER_SOCKET
+    }
+    #[cfg(not(unix))]
+    {
+        "npipe:////./pipe/docker_engine"
+    }
+}
+
+/// Docker API endpoint: a filesystem socket, or a tcp/http/ssh URL.
+/// A configured `socket_path` wins. Otherwise `DOCKER_HOST` is used: `unix://PATH`
+/// becomes that path (an empty path falls back to the default socket) and any other
+/// scheme is kept as a URL. An unset host uses the default socket.
+pub(crate) fn resolve_docker_endpoint(socket_path: Option<&str>, docker_host: Option<&str>) -> String {
+    if let Some(path) = socket_path.map(str::trim).filter(|path| !path.is_empty()) {
+        return path.strip_prefix("unix://").filter(|path| !path.is_empty()).unwrap_or(path).to_string();
+    }
+    match docker_host.map(str::trim).filter(|host| !host.is_empty()) {
+        Some(host) => match host.strip_prefix("unix://") {
+            Some("") => default_docker_socket().to_string(),
+            Some(path) => path.to_string(),
+            None => host.to_string(),
+        },
+        None => default_docker_socket().to_string(),
+    }
+}
+
+pub(crate) fn connect_docker_client(endpoint: &str) -> Result<Docker, BollardError> {
+    if endpoint.contains("://") {
+        Docker::connect_with_host(endpoint)
+    } else {
+        Docker::connect_with_socket(endpoint, CLIENT_TIMEOUT, API_DEFAULT_VERSION)
+    }
+}
+
+/// Wait for the engine to answer and select a Docker API version it supports.
+pub(crate) async fn wait_for_docker(endpoint: &str, retry_interval: Duration) -> Docker {
+    loop {
+        let negotiated = match connect_docker_client(endpoint) {
+            Ok(docker) => docker.negotiate_version().await,
+            Err(err) => Err(err),
+        };
+        match negotiated {
+            Ok(docker) => return docker,
+            Err(err) => {
+                error!(
+                    error = err.to_string(),
+                    retry_in_seconds = retry_interval.as_secs(),
+                    "Cannot query the Docker API: check that the daemon is running and that the configured endpoint is accessible"
+                );
+                tokio::time::sleep(retry_interval).await;
+            }
+        }
+    }
+}
+
 impl DockerOrchestrator {
     /// Connect to the Docker API socket, waiting for the API to answer.
     pub async fn new(daemon: &Daemon, retry_interval: Duration) -> Self {
         let options = daemon.docker.clone();
         let socket_path = options.as_ref().and_then(|options| options.socket_path.clone());
-        let docker = loop {
-            let connected = match &socket_path {
-                Some(path) => Docker::connect_with_socket(path, CLIENT_TIMEOUT, API_DEFAULT_VERSION),
-                None => Docker::connect_with_socket_defaults(),
-            };
-            // Docker rejects the requests of a client more recent than itself
-            let negotiated = match connected {
-                Ok(docker) => docker.negotiate_version().await,
-                Err(err) => Err(err),
-            };
-            match negotiated {
-                Ok(docker) => break docker,
-                Err(err) => {
-                    error!(
-                        error = err.to_string(),
-                        retry_in_seconds = retry_interval.as_secs(),
-                        "Cannot query the Docker API: check that the daemon is running and that the Composer user can read and write its socket"
-                    );
-                    tokio::time::sleep(retry_interval).await;
-                }
-            }
-        };
+        let docker_host = std::env::var("DOCKER_HOST").ok();
+        let endpoint = resolve_docker_endpoint(socket_path.as_deref(), docker_host.as_deref());
+        let docker = wait_for_docker(&endpoint, retry_interval).await;
         info!(
-            socket = socket_path.as_deref().unwrap_or("default"),
+            socket = endpoint.as_str(),
             api_version = docker.client_version().to_string(),
             "Connected to Docker"
         );
         #[cfg(unix)]
-        let compat = CompatApi::new(
-            socket_path.as_deref().unwrap_or(DEFAULT_DOCKER_SOCKET),
-            Some(docker.client_version().to_string()),
-        )
-        .ok();
+        let compat = if endpoint.contains("://") {
+            None
+        } else {
+            CompatApi::new(&endpoint, Some(docker.client_version().to_string())).ok()
+        };
         #[cfg(not(unix))]
         let compat = None;
         Self::with_engine(docker, ContainerEngine::Docker, compat, options, daemon.registry.clone())
@@ -174,13 +213,30 @@ impl DockerOrchestrator {
             info!(image = image, "Pulling image");
             return compat.pull_image(image, credentials.as_ref()).await;
         }
-        let mut pull = self.docker.create_image(
+        let mut docker = self.docker.clone();
+        if let Some(credentials) = credentials {
+            // Bollard uses standard Base64. Keep its transport and stream handling,
+            // but send the same base64url registry auth as the Unix compatibility client.
+            let auth = compat::encode_registry_auth(&credentials);
+            docker = docker.with_request_modifier(move |mut request| {
+                let header = request
+                    .headers_mut()
+                    .entry("x-registry-auth")
+                    .or_insert_with(|| {
+                        auth.parse()
+                            .expect("base64url is a valid HTTP header value")
+                    });
+                header.set_sensitive(true);
+                request
+            });
+        }
+        let mut pull = docker.create_image(
             Some(CreateImageOptions {
                 from_image: Some(image.to_string()),
                 ..Default::default()
             }),
             None,
-            credentials,
+            None,
         );
         loop {
             match tokio::time::timeout(compat::PULL_IDLE_TIMEOUT, pull.next()).await {
@@ -749,5 +805,96 @@ mod tests {
         assert_eq!(ulimits[0].name.as_deref(), Some("nofile"));
         assert!(host_config.binds.is_none());
         assert!(build_host_config(None, ContainerEngine::Docker, None).network_mode.is_none());
+    }
+
+    #[test]
+    fn docker_host_selects_the_socket_when_config_has_no_socket_path() {
+        let endpoint = resolve_docker_endpoint(
+            None,
+            Some("unix:///home/user/.colima/default/docker.sock"),
+        );
+        assert_eq!(endpoint, "/home/user/.colima/default/docker.sock");
+    }
+
+    #[test]
+    fn configured_socket_path_wins_over_docker_host() {
+        let endpoint = resolve_docker_endpoint(
+            Some("/run/custom.sock"),
+            Some("unix:///home/user/.colima/default/docker.sock"),
+        );
+        assert_eq!(endpoint, "/run/custom.sock");
+    }
+
+    #[test]
+    fn unset_docker_host_uses_the_default_socket() {
+        assert_eq!(resolve_docker_endpoint(None, None), default_docker_socket());
+    }
+
+    #[tokio::test]
+    async fn docker_host_regression_remote_private_pull_sends_base64url_auth() {
+        use base64::{Engine, engine::general_purpose::URL_SAFE};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("tcp://{}", listener.local_addr().unwrap());
+        let endpoint = resolve_docker_endpoint(None, Some(&host));
+        let orchestrator = DockerOrchestrator::with_engine(
+            connect_docker_client(&endpoint).unwrap(),
+            ContainerEngine::Docker,
+            None,
+            None,
+            None,
+        );
+        let credentials = DockerCredentials {
+            username: Some("xtm-it".into()),
+            password: Some("Xtm?Composer~Test>2026!".into()),
+            email: Some("it@example.com".into()),
+            serveraddress: Some("localhost:5000".into()),
+            ..Default::default()
+        };
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut stream).lines();
+            let request = lines.next_line().await.unwrap().unwrap();
+            assert!(request.starts_with("POST ") && request.contains("/images/create?"));
+            let mut auth = None;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("x-registry-auth")
+                {
+                    auth = Some(value.trim().to_owned());
+                }
+            }
+            let decoded = URL_SAFE.decode(auth.expect("registry auth header")).unwrap();
+            let auth: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+            assert_eq!(auth["username"], "xtm-it");
+            assert_eq!(auth["password"], "Xtm?Composer~Test>2026!");
+            assert_eq!(auth["serveraddress"], "localhost:5000");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(
+                orchestrator.pull_image("localhost:5000/private/image:latest", Some(credentials)),
+                server,
+            );
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn tcp_docker_host_is_kept_as_a_url() {
+        assert_eq!(
+            resolve_docker_endpoint(None, Some("tcp://127.0.0.1:2375")),
+            "tcp://127.0.0.1:2375"
+        );
     }
 }

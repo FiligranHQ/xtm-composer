@@ -1,6 +1,7 @@
 use crate::api::{ApiWorkload, WorkloadStatus};
 use crate::api::PROXY_CA_CERT_MOUNT_PATH;
 use crate::config::settings::{Registry, Swarm};
+use crate::orchestrator::docker::docker::{resolve_docker_endpoint, wait_for_docker};
 use crate::orchestrator::image::Image;
 use crate::orchestrator::swarm::SwarmOrchestrator;
 use crate::orchestrator::ensure_proxy_ca_file;
@@ -22,15 +23,25 @@ use bollard::query_parameters::{
     CreateImageOptions, InspectServiceOptions, ListServicesOptions, ListTasksOptions, LogsOptions,
     UpdateServiceOptions,
 };
-use bollard::Docker;
 use futures::future;
 use futures::TryStreamExt;
 use std::collections::HashMap;
+use std::time::Duration;
 use tracing::{debug, error, info};
 
 impl SwarmOrchestrator {
-    pub fn new(config: Swarm, registry: Option<Registry>) -> Self {
-        let docker = Docker::connect_with_socket_defaults().unwrap();
+    pub async fn new(config: Swarm, registry: Option<Registry>, retry_interval: Duration) -> Self {
+        let endpoint = resolve_docker_endpoint(None, std::env::var("DOCKER_HOST").ok().as_deref());
+        Self::connect(config, registry, &endpoint, retry_interval).await
+    }
+
+    async fn connect(
+        config: Swarm,
+        registry: Option<Registry>,
+        endpoint: &str,
+        retry_interval: Duration,
+    ) -> Self {
+        let docker = wait_for_docker(endpoint, retry_interval).await;
         Self {
             docker,
             config,
@@ -635,5 +646,59 @@ impl Orchestrator for SwarmOrchestrator {
             "running" => WorkloadStatus::Started,
             _ => WorkloadStatus::Stopped,
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn docker_host_regression_swarm_waits_for_missing_socket() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let socket = std::env::temp_dir()
+            .join(format!("xtm-swarm-{}-{nonce}.sock", std::process::id()));
+        let host = format!("unix://{}", socket.display());
+        let endpoint = resolve_docker_endpoint(None, Some(&host));
+        let config = serde_json::from_str("{}").unwrap();
+        let connect = SwarmOrchestrator::connect(config, None, &endpoint, Duration::from_millis(10));
+        tokio::pin!(connect);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut connect)
+                .await
+                .is_err(),
+            "Swarm must wait until its Docker socket is available"
+        );
+
+        let listener = UnixListener::bind(&socket).unwrap();
+        let engine = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut stream).lines();
+            let request = lines.next_line().await.unwrap().unwrap();
+            assert!(request.contains("/version "));
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let body = r#"{"ApiVersion":"1.41"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len(),
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        };
+        let connected = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(connect, engine).0
+        })
+        .await;
+        std::fs::remove_file(&socket).unwrap();
+        assert_eq!(connected.unwrap().docker.client_version().to_string(), "1.41");
     }
 }
