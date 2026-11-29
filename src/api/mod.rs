@@ -1315,9 +1315,19 @@ mod tests {
                 is_sensitive: false,
             },
             EnvVariable {
-                key: "NO_PROXY".into(),
+                key: "http_proxy".into(),
+                value: "http://opencti-lowercase-proxy:3128".into(),
+                is_sensitive: false,
+            },
+            EnvVariable {
+                key: "No_PrOxY".into(),
                 value: "localhost".into(),
                 is_sensitive: false,
+            },
+            EnvVariable {
+                key: "https_proxy".into(),
+                value: "https://opencti-proxy:8443".into(),
+                is_sensitive: true,
             },
         ];
         append_proxy_envs(
@@ -1340,6 +1350,14 @@ mod tests {
             .collect();
         assert_eq!(no_proxy.len(), 1, "NO_PROXY duplicated: {envs:?}");
         assert_eq!(no_proxy[0].value, "composer.internal");
+        let https: Vec<_> = envs
+            .iter()
+            .filter(|env| env.key.eq_ignore_ascii_case("HTTPS_PROXY"))
+            .collect();
+        assert_eq!(https.len(), 1, "HTTPS_PROXY duplicated: {envs:?}");
+        assert_eq!(https[0].key, "https_proxy");
+        assert_eq!(https[0].value, "https://opencti-proxy:8443");
+        assert!(https[0].is_sensitive);
     }
 
     #[test]
