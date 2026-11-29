@@ -68,10 +68,14 @@ async fn build_orchestrator(
         "docker" => Box::new(DockerOrchestrator::new(daemon_configuration, retry_interval).await),
         "podman" => Box::new(podman::connect(daemon_configuration, retry_interval).await),
         "swarm" => match daemon_configuration.swarm.clone() {
-            Some(config) => Box::new(SwarmOrchestrator::new(
-                config,
-                daemon_configuration.registry.clone(),
-            )),
+            Some(config) => Box::new(
+                SwarmOrchestrator::new(
+                    config,
+                    daemon_configuration.registry.clone(),
+                    retry_interval,
+                )
+                .await,
+            ),
             None => panic!("Missing swarm configuration"),
         },
         def => panic!("Invalid daemon configuration: {}", def),
