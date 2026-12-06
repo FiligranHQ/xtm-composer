@@ -1,4 +1,4 @@
-use crate::api::{ApiWorkload, ComposerApi, WorkloadStatus, RequestedStatus};
+use crate::api::{ApiWorkload, ComposerApi, RequestedStatus, WorkloadStatus};
 use crate::orchestrator::{ImagePullError, Orchestrator, OrchestratorContainer};
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -33,7 +33,11 @@ fn detect_workload_id_mismatch(
 /// Each workload has its own schedule: a single shared timer would let only the
 /// first workload of each cycle report its logs. A workload seen for the first
 /// time reports after one full schedule, as at startup.
-fn logs_due(log_ticks: &mut HashMap<String, Instant>, workload_id: &str, schedule: Duration) -> bool {
+fn logs_due(
+    log_ticks: &mut HashMap<String, Instant>,
+    workload_id: &str,
+    schedule: Duration,
+) -> bool {
     let now = Instant::now();
     let last = log_ticks.entry(workload_id.to_string()).or_insert(now);
     if now.duration_since(*last) >= schedule {
@@ -188,6 +192,34 @@ fn image_pull_message(outcome: &str, err: &ImagePullError) -> String {
     )
 }
 
+/// Refreshes a workload whose configuration changed on the image its tag points
+/// to now. On a moving tag (`:rolling`, `:latest`) the resolved digest is pinned:
+/// a plain refresh would put the bare tag back in the deployment, and a node that
+/// cached an older image under that tag would start the old image with the new
+/// configuration. When the registry cannot be read, the plain refresh is kept.
+async fn refresh_on_current_image(
+    orchestrator: &Box<dyn Orchestrator + Send + Sync>,
+    workload: &ApiWorkload,
+) {
+    match orchestrator.resolve_image_digest(workload).await {
+        Ok(Some(digest)) => {
+            orchestrator.refresh_image(workload, &digest).await;
+        }
+        Ok(None) => {
+            orchestrator.refresh(workload).await;
+        }
+        Err(error) => {
+            warn!(
+                id = workload.id,
+                image = workload.image,
+                error = error,
+                "Cannot read the digest of the workload image in its registry, refreshing on the tag"
+            );
+            orchestrator.refresh(workload).await;
+        }
+    }
+}
+
 async fn orchestrate_missing(
     log_ticks: &mut HashMap<String, Instant>,
     orchestrator: &Box<dyn Orchestrator + Send + Sync>,
@@ -259,15 +291,15 @@ async fn orchestrate_existing(
     } else {
         container_status
     };
-    
+
     // Update the workload status if needed
     let container_status_not_aligned = final_status != workload_status;
-    
+
     // Detect if workload just started
-    let just_started = container_status_not_aligned && 
-                       final_status == WorkloadStatus::Started && 
-                       workload_status == WorkloadStatus::Stopped;
-    
+    let just_started = container_status_not_aligned
+        && final_status == WorkloadStatus::Started
+        && workload_status == WorkloadStatus::Stopped;
+
     // Send the health metrics of a running workload on its own schedule, and at
     // once when it just started or its container changed (see health_due)
     if final_status == WorkloadStatus::Started {
@@ -294,8 +326,7 @@ async fn orchestrate_existing(
         }
     }
     if container_status_not_aligned {
-        api.patch_status(workload.id.clone(), final_status)
-            .await;
+        api.patch_status(workload.id.clone(), final_status).await;
         info!(id = workload_id, "Patch status");
     }
     // Messages of the composer, pushed to the platform with the workload logs
@@ -314,7 +345,7 @@ async fn orchestrate_existing(
         // Pull first: a missing image must not replace the running deployment
         match orchestrator.pull(workload).await {
             Ok(()) => {
-                orchestrator.refresh(workload).await;
+                refresh_on_current_image(orchestrator, workload).await;
             }
             Err(err) => {
                 error!(
@@ -439,9 +470,7 @@ async fn orchestrate_with_image_interval(
                     // manager, the cleanup below removes it and the workload gets
                     // deployed on the next cycle; otherwise (another manager's, or
                     // unlabeled, e.g. deployed by hand) it is left untouched.
-                    if let Some(found_id) =
-                        detect_workload_id_mismatch(&container, &workload.id)
-                    {
+                    if let Some(found_id) = detect_workload_id_mismatch(&container, &workload.id) {
                         error!(
                             name = workload.name,
                             expected_id = workload.id,
@@ -518,8 +547,8 @@ mod tests {
     use crate::api::ApiContractConfig;
     use crate::config::settings::Daemon;
     use crate::orchestrator::{
-        build_labels, config_hash_entries, ENV_CONFIG_HASH, LABEL_MANAGER, LABEL_PLATFORM,
-        LABEL_WORKLOAD_ID, LEGACY_LABEL_MANAGER,
+        ENV_CONFIG_HASH, LABEL_MANAGER, LABEL_PLATFORM, LABEL_WORKLOAD_ID, LEGACY_LABEL_MANAGER,
+        build_labels, config_hash_entries,
     };
     use std::sync::{Arc, Mutex};
 
@@ -542,8 +571,9 @@ mod tests {
         let mut owner = workload(id);
         owner.platform = platform.to_string();
         let labels = build_labels("shared-manager", &owner);
-        let envs: HashMap<String, String> =
-            config_hash_entries(&owner.contract_hash).into_iter().collect();
+        let envs: HashMap<String, String> = config_hash_entries(&owner.contract_hash)
+            .into_iter()
+            .collect();
 
         OrchestratorContainer {
             id: format!("container-{id}"),
@@ -718,7 +748,10 @@ mod tests {
     }
 
     impl FakeOrchestrator {
-        fn new(containers: Vec<OrchestratorContainer>, removed_ids: Arc<Mutex<Vec<String>>>) -> Self {
+        fn new(
+            containers: Vec<OrchestratorContainer>,
+            removed_ids: Arc<Mutex<Vec<String>>>,
+        ) -> Self {
             Self {
                 containers,
                 removed_ids,
@@ -846,15 +879,28 @@ mod tests {
         ];
 
         let removed_ids = Arc::new(Mutex::new(Vec::new()));
-        let orchestrator: Box<dyn Orchestrator + Send + Sync> =
-            Box::new(FakeOrchestrator::new(all_containers, Arc::clone(&removed_ids)));
-        let api: Box<dyn ComposerApi + Send + Sync> =
-            Box::new(FakeApi::new(vec![workload("A"), workload("B"), workload("C")]));
+        let orchestrator: Box<dyn Orchestrator + Send + Sync> = Box::new(FakeOrchestrator::new(
+            all_containers,
+            Arc::clone(&removed_ids),
+        ));
+        let api: Box<dyn ComposerApi + Send + Sync> = Box::new(FakeApi::new(vec![
+            workload("A"),
+            workload("B"),
+            workload("C"),
+        ]));
 
         let mut log_ticks = HashMap::new();
         let mut health_ticks = HashMap::new();
 
-        orchestrate_with_image_interval(&mut log_ticks, &mut health_ticks, &mut HashMap::new(), Duration::ZERO, &orchestrator, &api).await;
+        orchestrate_with_image_interval(
+            &mut log_ticks,
+            &mut health_ticks,
+            &mut HashMap::new(),
+            Duration::ZERO,
+            &orchestrator,
+            &api,
+        )
+        .await;
 
         let removed = removed_ids
             .lock()
@@ -877,15 +923,28 @@ mod tests {
         ];
 
         let removed_ids = Arc::new(Mutex::new(Vec::new()));
-        let orchestrator: Box<dyn Orchestrator + Send + Sync> =
-            Box::new(FakeOrchestrator::new(all_containers, Arc::clone(&removed_ids)));
-        let api: Box<dyn ComposerApi + Send + Sync> =
-            Box::new(FakeApi::new(vec![workload("A"), workload("B"), workload("C")]));
+        let orchestrator: Box<dyn Orchestrator + Send + Sync> = Box::new(FakeOrchestrator::new(
+            all_containers,
+            Arc::clone(&removed_ids),
+        ));
+        let api: Box<dyn ComposerApi + Send + Sync> = Box::new(FakeApi::new(vec![
+            workload("A"),
+            workload("B"),
+            workload("C"),
+        ]));
 
         let mut log_ticks = HashMap::new();
         let mut health_ticks = HashMap::new();
 
-        orchestrate_with_image_interval(&mut log_ticks, &mut health_ticks, &mut HashMap::new(), Duration::ZERO, &orchestrator, &api).await;
+        orchestrate_with_image_interval(
+            &mut log_ticks,
+            &mut health_ticks,
+            &mut HashMap::new(),
+            Duration::ZERO,
+            &orchestrator,
+            &api,
+        )
+        .await;
 
         let removed = removed_ids
             .lock()
@@ -896,21 +955,27 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_removes_legacy_orphan_without_platform_label() {
-        let all_containers = vec![
-            managed_container("A", "opencti"),
-            legacy_container("Z"),
-        ];
+        let all_containers = vec![managed_container("A", "opencti"), legacy_container("Z")];
 
         let removed_ids = Arc::new(Mutex::new(Vec::new()));
-        let orchestrator: Box<dyn Orchestrator + Send + Sync> =
-            Box::new(FakeOrchestrator::new(all_containers, Arc::clone(&removed_ids)));
-        let api: Box<dyn ComposerApi + Send + Sync> =
-            Box::new(FakeApi::new(vec![workload("A")]));
+        let orchestrator: Box<dyn Orchestrator + Send + Sync> = Box::new(FakeOrchestrator::new(
+            all_containers,
+            Arc::clone(&removed_ids),
+        ));
+        let api: Box<dyn ComposerApi + Send + Sync> = Box::new(FakeApi::new(vec![workload("A")]));
 
         let mut log_ticks = HashMap::new();
         let mut health_ticks = HashMap::new();
 
-        orchestrate_with_image_interval(&mut log_ticks, &mut health_ticks, &mut HashMap::new(), Duration::ZERO, &orchestrator, &api).await;
+        orchestrate_with_image_interval(
+            &mut log_ticks,
+            &mut health_ticks,
+            &mut HashMap::new(),
+            Duration::ZERO,
+            &orchestrator,
+            &api,
+        )
+        .await;
 
         let removed = removed_ids
             .lock()
@@ -921,27 +986,37 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_keeps_legacy_container_with_active_workload() {
-        let all_containers = vec![
-            managed_container("A", "opencti"),
-            legacy_container("B"),
-        ];
+        let all_containers = vec![managed_container("A", "opencti"), legacy_container("B")];
 
         let removed_ids = Arc::new(Mutex::new(Vec::new()));
-        let orchestrator: Box<dyn Orchestrator + Send + Sync> =
-            Box::new(FakeOrchestrator::new(all_containers, Arc::clone(&removed_ids)));
+        let orchestrator: Box<dyn Orchestrator + Send + Sync> = Box::new(FakeOrchestrator::new(
+            all_containers,
+            Arc::clone(&removed_ids),
+        ));
         let api: Box<dyn ComposerApi + Send + Sync> =
             Box::new(FakeApi::new(vec![workload("A"), workload("B")]));
 
         let mut log_ticks = HashMap::new();
         let mut health_ticks = HashMap::new();
 
-        orchestrate_with_image_interval(&mut log_ticks, &mut health_ticks, &mut HashMap::new(), Duration::ZERO, &orchestrator, &api).await;
+        orchestrate_with_image_interval(
+            &mut log_ticks,
+            &mut health_ticks,
+            &mut HashMap::new(),
+            Duration::ZERO,
+            &orchestrator,
+            &api,
+        )
+        .await;
 
         let removed = removed_ids
             .lock()
             .expect("mutex should not be poisoned")
             .clone();
-        assert!(removed.is_empty(), "active legacy container should not be removed: {removed:?}");
+        assert!(
+            removed.is_empty(),
+            "active legacy container should not be removed: {removed:?}"
+        );
     }
 
     #[tokio::test]
@@ -952,21 +1027,28 @@ mod tests {
         let mut stale_container = managed_container("A", "opencti");
         stale_container.name = "connector-a-old-name".to_string();
 
-        let all_containers = vec![
-            stale_container,
-            managed_container("B", "opencti"),
-        ];
+        let all_containers = vec![stale_container, managed_container("B", "opencti")];
 
         let removed_ids = Arc::new(Mutex::new(Vec::new()));
-        let orchestrator: Box<dyn Orchestrator + Send + Sync> =
-            Box::new(FakeOrchestrator::new(all_containers, Arc::clone(&removed_ids)));
+        let orchestrator: Box<dyn Orchestrator + Send + Sync> = Box::new(FakeOrchestrator::new(
+            all_containers,
+            Arc::clone(&removed_ids),
+        ));
         let api: Box<dyn ComposerApi + Send + Sync> =
             Box::new(FakeApi::new(vec![workload("A"), workload("B")]));
 
         let mut log_ticks = HashMap::new();
         let mut health_ticks = HashMap::new();
 
-        orchestrate_with_image_interval(&mut log_ticks, &mut health_ticks, &mut HashMap::new(), Duration::ZERO, &orchestrator, &api).await;
+        orchestrate_with_image_interval(
+            &mut log_ticks,
+            &mut health_ticks,
+            &mut HashMap::new(),
+            Duration::ZERO,
+            &orchestrator,
+            &api,
+        )
+        .await;
 
         let removed = removed_ids
             .lock()
@@ -988,21 +1070,34 @@ mod tests {
         ];
 
         let removed_ids = Arc::new(Mutex::new(Vec::new()));
-        let orchestrator: Box<dyn Orchestrator + Send + Sync> =
-            Box::new(FakeOrchestrator::new(all_containers, Arc::clone(&removed_ids)));
+        let orchestrator: Box<dyn Orchestrator + Send + Sync> = Box::new(FakeOrchestrator::new(
+            all_containers,
+            Arc::clone(&removed_ids),
+        ));
         let api: Box<dyn ComposerApi + Send + Sync> =
             Box::new(FakeApi::new(vec![workload("A"), workload("B")]));
 
         let mut log_ticks = HashMap::new();
         let mut health_ticks = HashMap::new();
 
-        orchestrate_with_image_interval(&mut log_ticks, &mut health_ticks, &mut HashMap::new(), Duration::ZERO, &orchestrator, &api).await;
+        orchestrate_with_image_interval(
+            &mut log_ticks,
+            &mut health_ticks,
+            &mut HashMap::new(),
+            Duration::ZERO,
+            &orchestrator,
+            &api,
+        )
+        .await;
 
         let removed = removed_ids
             .lock()
             .expect("mutex should not be poisoned")
             .clone();
-        assert!(removed.is_empty(), "correctly named containers should not be removed: {removed:?}");
+        assert!(
+            removed.is_empty(),
+            "correctly named containers should not be removed: {removed:?}"
+        );
     }
 
     /// Runs one orchestration cycle and returns the (actions, removed ids) seen
@@ -1020,10 +1115,24 @@ mod tests {
         let mut log_ticks = HashMap::new();
         let mut health_ticks = HashMap::new();
 
-        orchestrate_with_image_interval(&mut log_ticks, &mut health_ticks, &mut HashMap::new(), Duration::ZERO, &orchestrator, &api).await;
+        orchestrate_with_image_interval(
+            &mut log_ticks,
+            &mut health_ticks,
+            &mut HashMap::new(),
+            Duration::ZERO,
+            &orchestrator,
+            &api,
+        )
+        .await;
 
-        let actions = actions.lock().expect("mutex should not be poisoned").clone();
-        let removed = removed_ids.lock().expect("mutex should not be poisoned").clone();
+        let actions = actions
+            .lock()
+            .expect("mutex should not be poisoned")
+            .clone();
+        let removed = removed_ids
+            .lock()
+            .expect("mutex should not be poisoned")
+            .clone();
         (actions, removed)
     }
 
@@ -1062,8 +1171,14 @@ mod tests {
 
         let (actions, removed) = run_cycle(vec![foreign], vec![starting_workload("A")]).await;
 
-        assert!(actions.is_empty(), "colliding deployment must not be reconciled: {actions:?}");
-        assert!(removed.is_empty(), "foreign deployment must not be removed: {removed:?}");
+        assert!(
+            actions.is_empty(),
+            "colliding deployment must not be reconciled: {actions:?}"
+        );
+        assert!(
+            removed.is_empty(),
+            "foreign deployment must not be removed: {removed:?}"
+        );
     }
 
     /// Regression test for #162: a same-named deployment left by a deleted
@@ -1076,7 +1191,10 @@ mod tests {
 
         let (actions, removed) = run_cycle(vec![orphan], vec![starting_workload("A")]).await;
 
-        assert!(actions.is_empty(), "colliding deployment must not be reconciled: {actions:?}");
+        assert!(
+            actions.is_empty(),
+            "colliding deployment must not be reconciled: {actions:?}"
+        );
         assert_eq!(removed, vec!["OTHER".to_string()]);
     }
 
@@ -1092,8 +1210,14 @@ mod tests {
 
         let (actions, removed) = run_cycle(vec![unlabeled], vec![starting_workload("A")]).await;
 
-        assert!(actions.is_empty(), "unlabeled deployment must not be reconciled: {actions:?}");
-        assert!(removed.is_empty(), "unlabeled deployment must not be removed: {removed:?}");
+        assert!(
+            actions.is_empty(),
+            "unlabeled deployment must not be reconciled: {actions:?}"
+        );
+        assert!(
+            removed.is_empty(),
+            "unlabeled deployment must not be removed: {removed:?}"
+        );
     }
 
     /// Runs `cycles` orchestration cycles sharing the same log schedule state,
@@ -1106,20 +1230,35 @@ mod tests {
     ) -> Vec<(String, Vec<String>)> {
         let api = FakeApi::new(workloads.clone());
         let pushed_logs = Arc::clone(&api.pushed_logs);
-        let orchestrator: Box<dyn Orchestrator + Send + Sync> =
-            Box::new(FakeOrchestrator::new(containers, Arc::new(Mutex::new(Vec::new()))));
+        let orchestrator: Box<dyn Orchestrator + Send + Sync> = Box::new(FakeOrchestrator::new(
+            containers,
+            Arc::new(Mutex::new(Vec::new())),
+        ));
         let api: Box<dyn ComposerApi + Send + Sync> = Box::new(api);
 
         // FakeApi's logs schedule is 1h: pretend the last push was 2h ago.
-        let overdue = Instant::now().checked_sub(Duration::from_secs(7200)).unwrap();
+        let overdue = Instant::now()
+            .checked_sub(Duration::from_secs(7200))
+            .unwrap();
         let mut log_ticks: HashMap<String, Instant> =
             workloads.iter().map(|c| (c.id.clone(), overdue)).collect();
         let mut health_ticks = HashMap::new();
         for _ in 0..cycles {
-            orchestrate_with_image_interval(&mut log_ticks, &mut health_ticks, &mut HashMap::new(), Duration::ZERO, &orchestrator, &api).await;
+            orchestrate_with_image_interval(
+                &mut log_ticks,
+                &mut health_ticks,
+                &mut HashMap::new(),
+                Duration::ZERO,
+                &orchestrator,
+                &api,
+            )
+            .await;
         }
 
-        let pushed = pushed_logs.lock().expect("mutex should not be poisoned").clone();
+        let pushed = pushed_logs
+            .lock()
+            .expect("mutex should not be poisoned")
+            .clone();
         pushed
     }
 
@@ -1139,7 +1278,11 @@ mod tests {
         .await;
 
         let ids: Vec<&str> = pushed.iter().map(|(id, _)| id.as_str()).collect();
-        assert_eq!(ids, vec!["A", "B", "C"], "each connector once, not again on the 2nd cycle");
+        assert_eq!(
+            ids,
+            vec!["A", "B", "C"],
+            "each connector once, not again on the 2nd cycle"
+        );
     }
 
     fn running_workload(id: &str) -> ApiWorkload {
@@ -1165,11 +1308,24 @@ mod tests {
         let api = FakeApi::new(workloads);
         let patched_health = Arc::clone(&api.patched_health);
         let api: Box<dyn ComposerApi + Send + Sync> = Box::new(api);
-        let orchestrator: Box<dyn Orchestrator + Send + Sync> =
-            Box::new(FakeOrchestrator::new(containers, Arc::new(Mutex::new(Vec::new()))));
+        let orchestrator: Box<dyn Orchestrator + Send + Sync> = Box::new(FakeOrchestrator::new(
+            containers,
+            Arc::new(Mutex::new(Vec::new())),
+        ));
         let mut log_ticks = HashMap::new();
-        orchestrate_with_image_interval(&mut log_ticks, health_ticks, &mut HashMap::new(), Duration::ZERO, &orchestrator, &api).await;
-        patched_health.lock().expect("mutex should not be poisoned").clone()
+        orchestrate_with_image_interval(
+            &mut log_ticks,
+            health_ticks,
+            &mut HashMap::new(),
+            Duration::ZERO,
+            &orchestrator,
+            &api,
+        )
+        .await;
+        patched_health
+            .lock()
+            .expect("mutex should not be poisoned")
+            .clone()
     }
 
     /// Moves every health schedule one full period back, as if 30 s had elapsed.
@@ -1195,16 +1351,27 @@ mod tests {
         let patched_terminations = Arc::clone(&api.patched_terminations);
         let pushed_logs = Arc::clone(&api.pushed_logs);
         let api: Box<dyn ComposerApi + Send + Sync> = Box::new(api);
-        let orchestrator: Box<dyn Orchestrator + Send + Sync> =
-            Box::new(FakeOrchestrator::new(vec![container], Arc::new(Mutex::new(Vec::new()))));
+        let orchestrator: Box<dyn Orchestrator + Send + Sync> = Box::new(FakeOrchestrator::new(
+            vec![container],
+            Arc::new(Mutex::new(Vec::new())),
+        ));
         let mut log_ticks: HashMap<String, Instant> = HashMap::from([(
             "A".to_string(),
-            Instant::now().checked_sub(Duration::from_secs(7200)).unwrap(),
+            Instant::now()
+                .checked_sub(Duration::from_secs(7200))
+                .unwrap(),
         )]);
         let mut health_ticks = HashMap::new();
         let mut image_ticks = HashMap::new();
 
-        orchestrate(&mut log_ticks, &mut health_ticks, &mut image_ticks, &orchestrator, &api).await;
+        orchestrate(
+            &mut log_ticks,
+            &mut health_ticks,
+            &mut image_ticks,
+            &orchestrator,
+            &api,
+        )
+        .await;
 
         let terminations = patched_terminations.lock().unwrap().clone();
         assert_eq!(terminations, vec![Some(termination.clone())]);
@@ -1224,7 +1391,13 @@ mod tests {
                 running_container("C", "2026-11-23T05:00:00Z"),
             ]
         };
-        let workloads = || vec![running_workload("A"), running_workload("B"), running_workload("C")];
+        let workloads = || {
+            vec![
+                running_workload("A"),
+                running_workload("B"),
+                running_workload("C"),
+            ]
+        };
         let mut health_ticks = HashMap::new();
         let ids = |reports: Vec<(String, String)>| -> Vec<String> {
             reports.into_iter().map(|(id, _)| id).collect()
@@ -1250,7 +1423,10 @@ mod tests {
         let mut health_ticks = HashMap::new();
         let first = run_health_cycle(
             &mut health_ticks,
-            vec![running_container("A", "2026-11-23T04:57:00Z"), running_container("B", "2026-11-23T04:57:00Z")],
+            vec![
+                running_container("A", "2026-11-23T04:57:00Z"),
+                running_container("B", "2026-11-23T04:57:00Z"),
+            ],
             vec![running_workload("A"), running_workload("B")],
         )
         .await;
@@ -1300,7 +1476,11 @@ mod tests {
 
         let pushed = run_cycles_with_due_logs(vec![foreign], vec![workload("A")], 2).await;
 
-        assert_eq!(pushed.len(), 1, "one message per schedule, not every cycle: {pushed:?}");
+        assert_eq!(
+            pushed.len(),
+            1,
+            "one message per schedule, not every cycle: {pushed:?}"
+        );
         let (id, logs) = &pushed[0];
         assert_eq!(id, "A");
         assert!(
@@ -1345,8 +1525,14 @@ mod tests {
         )
         .await;
 
-        assert!(actions.is_empty(), "deployment must be left untouched: {actions:?}");
-        assert!(removed.is_empty(), "deployment must not be removed: {removed:?}");
+        assert!(
+            actions.is_empty(),
+            "deployment must be left untouched: {actions:?}"
+        );
+        assert!(
+            removed.is_empty(),
+            "deployment must not be removed: {removed:?}"
+        );
     }
 
     /// Regression test for #164: a workload whose secrets cannot be decrypted
@@ -1355,7 +1541,10 @@ mod tests {
     async fn orchestrate_does_not_deploy_when_secrets_cannot_be_decrypted() {
         let (actions, _) = run_cycle(vec![], vec![undecryptable_workload("A")]).await;
 
-        assert!(actions.is_empty(), "connector must not be deployed: {actions:?}");
+        assert!(
+            actions.is_empty(),
+            "connector must not be deployed: {actions:?}"
+        );
     }
 
     /// Start/stop reuse the existing deployment and its previous configuration,
@@ -1368,7 +1557,10 @@ mod tests {
         let (actions, removed) = run_cycle(vec![running], vec![undecryptable_workload("A")]).await;
 
         assert_eq!(actions, vec!["stop:A"]);
-        assert!(removed.is_empty(), "deployment must not be removed: {removed:?}");
+        assert!(
+            removed.is_empty(),
+            "deployment must not be removed: {removed:?}"
+        );
     }
 
     /// Regression test for #136: the platform filter must read the current
@@ -1415,11 +1607,71 @@ mod tests {
             .insert(ENV_CONFIG_HASH.to_string(), "old-hash".to_string());
         let up_to_date = current_container("B", "opencti");
 
-        let (actions, removed) =
-            run_cycle(vec![outdated, up_to_date], vec![workload("A"), workload("B")]).await;
+        let (actions, removed) = run_cycle(
+            vec![outdated, up_to_date],
+            vec![workload("A"), workload("B")],
+        )
+        .await;
 
         assert_eq!(actions, vec!["refresh:A"]);
         assert!(removed.is_empty(), "nothing should be removed: {removed:?}");
+    }
+
+    /// Runs one cycle over workload A whose configuration changed, its tag
+    /// resolving as given, and returns the actions of the fake orchestrator.
+    async fn run_configuration_change(resolved: Result<Option<String>, String>) -> Vec<String> {
+        let mut outdated = current_container("A", "opencti");
+        outdated
+            .envs
+            .insert(ENV_CONFIG_HASH.to_string(), "old-hash".to_string());
+        let mut orchestrator =
+            FakeOrchestrator::new(vec![outdated], Arc::new(Mutex::new(Vec::new())));
+        orchestrator
+            .resolved_digests
+            .insert("A".to_string(), resolved);
+        let actions = Arc::clone(&orchestrator.actions);
+        let orchestrator: Box<dyn Orchestrator + Send + Sync> = Box::new(orchestrator);
+        let api: Box<dyn ComposerApi + Send + Sync> = Box::new(FakeApi::new(vec![workload("A")]));
+        orchestrate_with_image_interval(
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            Duration::ZERO,
+            &orchestrator,
+            &api,
+        )
+        .await;
+        actions
+            .lock()
+            .expect("mutex should not be poisoned")
+            .clone()
+    }
+
+    /// A configuration change on a moving tag is deployed on the digest the tag
+    /// points to now, never on the bare tag: a node that cached an older image
+    /// under `:rolling` would start the old image with the new configuration
+    /// (a connector-sdk fix pushed under `:rolling` stayed absent on restart).
+    #[tokio::test]
+    async fn a_configuration_change_on_a_moving_tag_pins_the_current_digest() {
+        let actions = run_configuration_change(Ok(Some(NEW_DIGEST.to_string()))).await;
+
+        assert_eq!(actions, vec![format!("refresh_image@{NEW_DIGEST}:A")]);
+    }
+
+    /// A pinned version does not move: the refresh keeps the image as written.
+    #[tokio::test]
+    async fn a_configuration_change_on_a_pinned_image_refreshes_on_it() {
+        let actions = run_configuration_change(Ok(None)).await;
+
+        assert_eq!(actions, vec!["refresh:A"]);
+    }
+
+    /// A registry error never blocks a configuration change: refreshed on the tag.
+    #[tokio::test]
+    async fn a_configuration_change_is_applied_when_the_registry_cannot_be_read() {
+        let actions = run_configuration_change(Err("the registry answered 503".to_string())).await;
+
+        assert_eq!(actions, vec!["refresh:A"]);
     }
 
     /// A container deployed before #136 is only refreshed when its legacy
@@ -1432,8 +1684,11 @@ mod tests {
             .insert("OPENCTI_CONFIG_HASH".to_string(), "old-hash".to_string());
         let up_to_date = legacy_container("B");
 
-        let (actions, removed) =
-            run_cycle(vec![outdated, up_to_date], vec![workload("A"), workload("B")]).await;
+        let (actions, removed) = run_cycle(
+            vec![outdated, up_to_date],
+            vec![workload("A"), workload("B")],
+        )
+        .await;
 
         assert_eq!(actions, vec!["refresh:A"]);
         assert!(removed.is_empty(), "nothing should be removed: {removed:?}");
@@ -1445,9 +1700,10 @@ mod tests {
     #[tokio::test]
     async fn orchestrate_compares_the_legacy_hash_updated_by_an_older_composer() {
         let mut refreshed_by_older = managed_container("A", "opencti");
-        refreshed_by_older
-            .envs
-            .insert("OPENCTI_CONFIG_HASH".to_string(), "older-composer-hash".to_string());
+        refreshed_by_older.envs.insert(
+            "OPENCTI_CONFIG_HASH".to_string(),
+            "older-composer-hash".to_string(),
+        );
 
         let (actions, removed) = run_cycle(vec![refreshed_by_older], vec![workload("A")]).await;
 
@@ -1462,12 +1718,17 @@ mod tests {
 
         let (actions, removed) = run_cycle(vec![orphan], vec![starting_workload("A")]).await;
 
-        assert!(actions.is_empty(), "colliding deployment must not be reconciled: {actions:?}");
+        assert!(
+            actions.is_empty(),
+            "colliding deployment must not be reconciled: {actions:?}"
+        );
         assert_eq!(removed, vec!["OTHER".to_string()]);
     }
 
-    const RUNNING_DIGEST: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
-    const NEW_DIGEST: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+    const RUNNING_DIGEST: &str =
+        "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    const NEW_DIGEST: &str =
+        "sha256:2222222222222222222222222222222222222222222222222222222222222222";
 
     /// What one cycle did about the image of a running workload on its tag.
     struct ImageCycle {
@@ -1491,7 +1752,9 @@ mod tests {
         workload.image = image.to_string();
         let mut orchestrator =
             FakeOrchestrator::new(vec![container], Arc::new(Mutex::new(Vec::new())));
-        orchestrator.resolved_digests.insert("A".to_string(), resolved);
+        orchestrator
+            .resolved_digests
+            .insert("A".to_string(), resolved);
         if unpullable {
             orchestrator.unpullable = vec!["A".to_string()];
         }
@@ -1501,7 +1764,9 @@ mod tests {
         let api = FakeApi::new(vec![workload]);
         let pushed_logs = Arc::clone(&api.pushed_logs);
         let api: Box<dyn ComposerApi + Send + Sync> = Box::new(api);
-        let overdue = Instant::now().checked_sub(Duration::from_secs(7200)).unwrap();
+        let overdue = Instant::now()
+            .checked_sub(Duration::from_secs(7200))
+            .unwrap();
         let mut log_ticks = HashMap::from([("A".to_string(), overdue)]);
         let mut health_ticks = HashMap::new();
         orchestrate_with_image_interval(
@@ -1519,7 +1784,10 @@ mod tests {
         ImageCycle {
             actions: lock(&actions),
             lookups: lock(&lookups),
-            logs: pushed_logs.lock().expect("mutex should not be poisoned").clone(),
+            logs: pushed_logs
+                .lock()
+                .expect("mutex should not be poisoned")
+                .clone(),
         }
     }
 
@@ -1537,11 +1805,16 @@ mod tests {
         )
         .await;
 
-        assert_eq!(outcome.actions, vec![format!("refresh_image@{NEW_DIGEST}:A")]);
+        assert_eq!(
+            outcome.actions,
+            vec![format!("refresh_image@{NEW_DIGEST}:A")]
+        );
         let (_, logs) = &outcome.logs[0];
         assert_eq!(
             logs.last(),
-            Some(&format!("[XTM Composer] Image updated: {RUNNING_DIGEST} -> {NEW_DIGEST}"))
+            Some(&format!(
+                "[XTM Composer] Image updated: {RUNNING_DIGEST} -> {NEW_DIGEST}"
+            ))
         );
     }
 
@@ -1608,7 +1881,9 @@ mod tests {
         assert!(outcome.actions.is_empty(), "{:?}", outcome.actions);
         let (_, logs) = &outcome.logs[0];
         assert!(
-            logs.last().unwrap().starts_with("[XTM Composer] Connector not updated, the previous deployment is kept"),
+            logs.last().unwrap().starts_with(
+                "[XTM Composer] Connector not updated, the previous deployment is kept"
+            ),
             "{logs:?}"
         );
     }
@@ -1618,17 +1893,41 @@ mod tests {
     async fn the_registry_is_looked_up_once_per_interval() {
         let mut image_ticks = HashMap::new();
         let resolved = || Ok(Some(RUNNING_DIGEST.to_string()));
-        let first =
-            run_image_cycle(&mut image_ticks, TEN_MINUTES, "acme/test:rolling", resolved(), false).await;
-        let second =
-            run_image_cycle(&mut image_ticks, TEN_MINUTES, "acme/test:rolling", resolved(), false).await;
+        let first = run_image_cycle(
+            &mut image_ticks,
+            TEN_MINUTES,
+            "acme/test:rolling",
+            resolved(),
+            false,
+        )
+        .await;
+        let second = run_image_cycle(
+            &mut image_ticks,
+            TEN_MINUTES,
+            "acme/test:rolling",
+            resolved(),
+            false,
+        )
+        .await;
         for tick in image_ticks.values_mut() {
             *tick = tick.checked_sub(TEN_MINUTES).unwrap();
         }
-        let third =
-            run_image_cycle(&mut image_ticks, TEN_MINUTES, "acme/test:rolling", resolved(), false).await;
-        let disabled =
-            run_image_cycle(&mut HashMap::new(), Duration::ZERO, "acme/test:rolling", resolved(), false).await;
+        let third = run_image_cycle(
+            &mut image_ticks,
+            TEN_MINUTES,
+            "acme/test:rolling",
+            resolved(),
+            false,
+        )
+        .await;
+        let disabled = run_image_cycle(
+            &mut HashMap::new(),
+            Duration::ZERO,
+            "acme/test:rolling",
+            resolved(),
+            false,
+        )
+        .await;
 
         assert_eq!(first.lookups, vec!["A"]);
         assert!(second.lookups.is_empty(), "{:?}", second.lookups);
@@ -1666,7 +1965,15 @@ mod tests {
         let mut log_ticks: HashMap<String, Instant> =
             workloads.iter().map(|c| (c.id.clone(), overdue)).collect();
         let mut health_ticks = HashMap::new();
-        orchestrate_with_image_interval(&mut log_ticks, &mut health_ticks, &mut HashMap::new(), Duration::ZERO, &orchestrator, &api).await;
+        orchestrate_with_image_interval(
+            &mut log_ticks,
+            &mut health_ticks,
+            &mut HashMap::new(),
+            Duration::ZERO,
+            &orchestrator,
+            &api,
+        )
+        .await;
 
         let lock = |mutex: &Arc<Mutex<Vec<String>>>| {
             mutex.lock().expect("mutex should not be poisoned").clone()
